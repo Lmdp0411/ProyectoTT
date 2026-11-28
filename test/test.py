@@ -83,7 +83,8 @@ async def medir_ciclos_digito(dut):
 
 async def verificar_pantalla(dut, etiqueta, esperado, ciclos_digito):
     pantalla = ["?"] * 6
-    await ClockCycles(dut.clk, 100)
+    # Espera 130 ciclos para garantizar que el motor unificado (108 ciclos) termine
+    await ClockCycles(dut.clk, 130)
 
     for _ in range(6):
         await Timer(1, units="ns")
@@ -102,13 +103,14 @@ async def verificar_pantalla(dut, etiqueta, esperado, ciclos_digito):
 async def test_project(dut):
     cocotb.start_soon(Clock(dut.clk, 100, units="ns").start())
 
-    ventana = 4000
+    # En RTL (test) lee CICLOS_VENTANA=4000; en Gate-Level (gl_test) usa 10_000_000
+    ventana = 10_000_000
     try:
         v_read = int(dut.user_project.u_motor_top.CICLOS_VENTANA.value)
         if v_read > 0:
             ventana = v_read
     except Exception:
-        pass
+        ventana = 10_000_000
 
     estado = {"idx": 0, "enc_a": 0, "enc_b": 0, "modo": 1}
     dut.ui_in.value = 100
