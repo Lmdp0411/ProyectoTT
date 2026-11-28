@@ -1,17 +1,14 @@
 `default_nettype none
 
-// ============================================================================
-// WRAPPER OFICIAL DE TINY TAPEOUT (tt_um_lmdp0411_motor_ctrl)
-// ============================================================================
 module tt_um_lmdp0411_motor_ctrl (
-    input  wire [7:0] ui_in,    // Entradas dedicadas: ppr[7:0]
-    output wire [7:0] uo_out,   // Salidas dedicadas: {an[0], seg[6:0]}
-    input  wire [7:0] uio_in,   // Bidireccional (entrada): {5'b0, modo, enc_b, enc_a}
-    output wire [7:0] uio_out,  // Bidireccional (salida): {an[5:1], 3'b000}
-    output wire [7:0] uio_oe,   // Dirección (1=salida, 0=entrada)
-    input  wire       ena,      // Habilitación del diseño
-    input  wire       clk,      // Reloj maestro de 10 MHz
-    input  wire       rst_n     // Reset activo en bajo
+    input  wire [7:0] ui_in,
+    output wire [7:0] uo_out,
+    input  wire [7:0] uio_in,
+    output wire [7:0] uio_out,
+    output wire [7:0] uio_oe,
+    input  wire       ena,
+    input  wire       clk,
+    input  wire       rst_n
 );
 
     wire [6:0] seg_w;
@@ -40,9 +37,6 @@ module tt_um_lmdp0411_motor_ctrl (
 endmodule
 
 
-// ============================================================================
-// 1. MÓDULO DE INTEGRACIÓN PRINCIPAL (Divisor Compartido + Contador Módulo)
-// ============================================================================
 module top #(
     parameter logic [31:0] CICLOS_VENTANA = 32'd10_000_000,
     parameter logic [31:0] CICLOS_DIGITO  = 32'd9_000
@@ -123,9 +117,6 @@ module top #(
 endmodule
 
 
-// ============================================================================
-// 2. DECODIFICADOR EN CUADRATURA 4X
-// ============================================================================
 module detector_flancos_4x (
     input  logic clk,
     input  logic rst,
@@ -155,7 +146,6 @@ module detector_flancos_4x (
     always_comb begin
         step_en = 1'b0;
         dir     = 1'b0;
-
         case ({prev_a, prev_b, sync_a[1], sync_b[1]})
             4'b00_10, 4'b10_11, 4'b11_01, 4'b01_00: begin
                 step_en = 1'b1;
@@ -175,9 +165,6 @@ module detector_flancos_4x (
 endmodule
 
 
-// ============================================================================
-// 3. CONTADOR MÓDULO (4 * PPR) CON SIGNO DE POSICIÓN (ELIMINA DIVISOR DE MÓDULO)
-// ============================================================================
 module contador_mod_4ppr (
     input  logic       clk,
     input  logic       rst,
@@ -199,13 +186,11 @@ module contador_mod_4ppr (
                 flancos_mod <= 10'd1;
                 dist_neg    <= ~dir;
             end else if (dir == ~dist_neg) begin
-                // Avanzando en el mismo sentido respecto al origen
                 if (flancos_mod + 10'd1 >= max_flancos)
                     flancos_mod <= 10'd0;
                 else
                     flancos_mod <= flancos_mod + 10'd1;
             end else begin
-                // Regresando hacia el origen (0°)
                 if (flancos_mod == 10'd1) begin
                     flancos_mod <= 10'd0;
                     dist_neg    <= 1'b0;
@@ -219,9 +204,6 @@ module contador_mod_4ppr (
 endmodule
 
 
-// ============================================================================
-// 4. CALCULADOR UNIFICADO DE VELOCIDAD (RPM) Y ÁNGULO (GRADOS) - 1 DIVISOR
-// ============================================================================
 module calculador_vel_dist #(
     parameter logic [31:0] CICLOS_VENTANA = 32'd10_000_000
 )(
@@ -237,50 +219,48 @@ module calculador_vel_dist #(
 );
 
     logic [23:0] cnt_tiempo;
-    logic [17:0] pulsos_ventana;
+    logic [16:0] pulsos_ventana;
     logic [16:0] vel_lat;
 
-    // Divisor secuencial único de 22 bits compartido
     logic        div_busy;
     logic        div_is_vel;
     logic [4:0]  div_bit;
     logic [7:0]  div_rem;
-    logic [21:0] div_quo;
+    logic [20:0] div_quo;
     logic [7:0]  div_den;
     logic        div_sign_lat;
 
-    wire  [8:0]  rem_next = {div_rem, div_quo[21]};
+    wire  [8:0]  rem_next = {div_rem, div_quo[20]};
+    wire  [20:0] prod_15  = ({4'd0, pulsos_ventana} << 4) - {4'd0, pulsos_ventana};
     wire  [16:0] prod_90  = ({7'd0, flancos_mod} << 6) + ({7'd0, flancos_mod} << 4) +
                             ({7'd0, flancos_mod} << 3) + ({7'd0, flancos_mod} << 1);
 
     always_ff @(posedge clk) begin
         if (rst) begin
             cnt_tiempo     <= 24'd0;
-            pulsos_ventana <= 18'd0;
+            pulsos_ventana <= 17'd0;
             vel_lat        <= 17'd0;
             div_busy       <= 1'b0;
             div_is_vel     <= 1'b0;
             div_bit        <= 5'd0;
             div_rem        <= 8'd0;
-            div_quo        <= 22'd0;
+            div_quo        <= 21'd0;
             div_den        <= 8'd0;
             div_sign_lat   <= 1'b0;
             mag_out        <= 17'd0;
             sign_out       <= 1'b0;
         end else begin
-            // Ventana de tiempo continua para RPM
             if (cnt_tiempo == CICLOS_VENTANA[23:0] - 24'd1) begin
                 cnt_tiempo     <= 24'd0;
-                pulsos_ventana <= step_en ? 18'd1 : 18'd0;
+                pulsos_ventana <= step_en ? 17'd1 : 17'd0;
 
                 if (ppr == 8'd0) begin
                     vel_lat <= 17'd0;
                 end else begin
-                    // Prioridad al cierre de ventana de velocidad: (pulsos * 15) / ppr
-                    div_quo      <= ({4'd0, pulsos_ventana} << 4) - {4'd0, pulsos_ventana};
+                    div_quo      <= prod_15;
                     div_rem      <= 8'd0;
                     div_den      <= ppr;
-                    div_bit      <= 5'd21;
+                    div_bit      <= 5'd20;
                     div_is_vel   <= 1'b1;
                     div_sign_lat <= 1'b0;
                     div_busy     <= 1'b1;
@@ -288,9 +268,8 @@ module calculador_vel_dist #(
             end else begin
                 cnt_tiempo <= cnt_tiempo + 24'd1;
                 if (step_en)
-                    pulsos_ventana <= pulsos_ventana + 18'd1;
+                    pulsos_ventana <= pulsos_ventana + 17'd1;
 
-                // Si el divisor está libre y estamos en modo ángulo, calcular (flancos_mod * 90) / ppr
                 if (!div_busy) begin
                     if (ppr == 8'd0) begin
                         mag_out  <= 17'd0;
@@ -299,10 +278,10 @@ module calculador_vel_dist #(
                         mag_out  <= vel_lat;
                         sign_out <= 1'b0;
                     end else begin
-                        div_quo      <= {5'd0, prod_90};
+                        div_quo      <= {4'd0, prod_90};
                         div_rem      <= 8'd0;
                         div_den      <= ppr;
-                        div_bit      <= 5'd21;
+                        div_bit      <= 5'd20;
                         div_is_vel   <= 1'b0;
                         div_sign_lat <= dist_neg;
                         div_busy     <= 1'b1;
@@ -310,23 +289,22 @@ module calculador_vel_dist #(
                 end
             end
 
-            // Motor de división secuencial (22 ciclos)
             if (div_busy) begin
                 if (rem_next >= {1'b0, div_den}) begin
                     div_rem <= rem_next[7:0] - div_den;
-                    div_quo <= {div_quo[20:0], 1'b1};
+                    div_quo <= {div_quo[19:0], 1'b1};
                 end else begin
                     div_rem <= rem_next[7:0];
-                    div_quo <= {div_quo[20:0], 1'b0};
+                    div_quo <= {div_quo[19:0], 1'b0};
                 end
 
                 if (div_bit == 5'd0) begin
                     div_busy <= 1'b0;
                     if (div_is_vel) begin
-                        vel_lat <= (div_quo[20:0] > 21'd99999) ? 17'd99999 :
+                        vel_lat <= (div_quo[19:0] > 20'd99999) ? 17'd99999 :
                                    (rem_next >= {1'b0, div_den}) ? {div_quo[15:0], 1'b1} : {div_quo[15:0], 1'b0};
                         if (modo == 1'b0) begin
-                            mag_out  <= (div_quo[20:0] > 21'd99999) ? 17'd99999 :
+                            mag_out  <= (div_quo[19:0] > 20'd99999) ? 17'd99999 :
                                         (rem_next >= {1'b0, div_den}) ? {div_quo[15:0], 1'b1} : {div_quo[15:0], 1'b0};
                             sign_out <= 1'b0;
                         end
@@ -344,9 +322,6 @@ module calculador_vel_dist #(
 endmodule
 
 
-// ============================================================================
-// 5. CONVERTIDOR BINARIO A BCD DE 5 DÍGITOS (DOUBLE DABBLE 17 BITS COMPACTO)
-// ============================================================================
 module bin_bcd_17 (
     input  logic        clk,
     input  logic        rst,
@@ -364,12 +339,11 @@ module bin_bcd_17 (
     logic        signo;
 
     always_comb begin
-        for (int i = 0; i < 5; i++) begin
-            if (decimal[i*4 +: 4] >= 4'd5)
-                decimal_adj[i*4 +: 4] = decimal[i*4 +: 4] + 4'd3;
-            else
-                decimal_adj[i*4 +: 4] = decimal[i*4 +: 4];
-        end
+        decimal_adj[3:0]   = (decimal[3:0]   >= 4'd5) ? (decimal[3:0]   + 4'd3) : decimal[3:0];
+        decimal_adj[7:4]   = (decimal[7:4]   >= 4'd5) ? (decimal[7:4]   + 4'd3) : decimal[7:4];
+        decimal_adj[11:8]  = (decimal[11:8]  >= 4'd5) ? (decimal[11:8]  + 4'd3) : decimal[11:8];
+        decimal_adj[15:12] = (decimal[15:12] >= 4'd5) ? (decimal[15:12] + 4'd3) : decimal[15:12];
+        decimal_adj[19:16] = (decimal[19:16] >= 4'd5) ? (decimal[19:16] + 4'd3) : decimal[19:16];
     end
 
     always_ff @(posedge clk) begin
@@ -402,9 +376,6 @@ module bin_bcd_17 (
 endmodule
 
 
-// ============================================================================
-// 6. CONTROLADOR MULTIPLEXADO DE 6 DISPLAYS (14 BITS REFRESCO)
-// ============================================================================
 module display_7seg #(
     parameter logic [31:0] CICLOS_DIGITO = 32'd9_000
 )(
@@ -433,16 +404,14 @@ module display_7seg #(
     end
 
     always_comb begin
-        an          = 6'b11_1111;
-        current_bcd = 4'hF;
-
-        if (digit_sel < 3'd5) begin
-            an[digit_sel] = 1'b0;
-            current_bcd   = bcd_in[digit_sel*4 +: 4];
-        end else begin
-            an[5]       = 1'b0;
-            current_bcd = sign_in ? 4'hE : 4'hF;
-        end
+        case (digit_sel)
+            3'd0: begin an = 6'b11_1110; current_bcd = bcd_in[3:0];   end
+            3'd1: begin an = 6'b11_1101; current_bcd = bcd_in[7:4];   end
+            3'd2: begin an = 6'b11_1011; current_bcd = bcd_in[11:8];  end
+            3'd3: begin an = 6'b11_0111; current_bcd = bcd_in[15:12]; end
+            3'd4: begin an = 6'b10_1111; current_bcd = bcd_in[19:16]; end
+            default: begin an = 6'b01_1111; current_bcd = sign_in ? 4'hE : 4'hF; end
+        endcase
     end
 
     always_comb begin
