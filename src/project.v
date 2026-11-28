@@ -17,7 +17,6 @@ module tt_um_lmdp0411_motor_ctrl (
     wire [6:0] seg_w;
     wire [5:0] an_w;
 
-    // uio[7:3] = salidas (1) para an[5:1]; uio[2:0] = entradas (0) para modo, enc_b, enc_a
     assign uio_oe  = 8'b1111_1000;
     assign uo_out  = {an_w[0], seg_w};
     assign uio_out = {an_w[5:1], 3'b000};
@@ -42,7 +41,7 @@ endmodule
 
 
 // ============================================================================
-// 1. MÓDULO DE INTEGRACIÓN PRINCIPAL (top - 24 pines de usuario)
+// 1. MÓDULO DE INTEGRACIÓN PRINCIPAL (top - Optimizado para 1x1 Tile)
 // ============================================================================
 module top #(
     parameter logic [31:0] CICLOS_VENTANA = 32'd10_000_000,
@@ -61,12 +60,13 @@ module top #(
     logic               step_en;
     logic               dir;
     logic signed [31:0] count;
-    logic        [31:0] vel_out;
-    logic        [31:0] dist_mag;
+    logic        [19:0] vel_out;
+    logic        [8:0]  dist_mag;
     logic               dist_neg;
 
-    logic signed [31:0] num_bcd_in;
-    logic        [39:0] bcd_out;
+    logic        [19:0] mag_bcd_in;
+    logic               sign_bcd_in;
+    logic        [19:0] bcd_out;
     logic               signo_out;
 
     detector_flancos_4x u_decod (
@@ -97,20 +97,22 @@ module top #(
     );
 
     medidor_dist u_dist (
+        .clk      (clk),
+        .rst      (rst),
         .count    (count),
         .ppr      (ppr),
         .dist_mag (dist_mag),
         .dist_neg (dist_neg)
     );
 
-    assign num_bcd_in = (modo == 1'b0) ? signed'({1'b0, vel_out[30:0]}) :
-                        (dist_neg)     ? -signed'({1'b0, dist_mag[30:0]}) :
-                                         signed'({1'b0, dist_mag[30:0]});
+    assign mag_bcd_in  = (modo == 1'b0) ? vel_out : {11'd0, dist_mag};
+    assign sign_bcd_in = (modo == 1'b0) ? 1'b0    : dist_neg;
 
-    bin_bcd_32 u_bcd (
+    bin_bcd_20 u_bcd (
         .clk       (clk),
         .rst       (rst),
-        .num_in    (num_bcd_in),
+        .mag_in    (mag_bcd_in),
+        .sign_in   (sign_bcd_in),
         .num_out   (bcd_out),
         .signo_out (signo_out)
     );
@@ -211,7 +213,7 @@ endmodule
 
 
 // ============================================================================
-// 4. MEDIDOR DE VELOCIDAD EN RPM (PPR DE 8 BITS)
+// 4. MEDIDOR DE VELOCIDAD EN RPM (DIVISIÓN SECUENCIAL LIGERA)
 // ============================================================================
 module medidor_vel #(
     parameter logic [31:0] CICLOS_VENTANA = 32'd10_000_000
@@ -220,32 +222,72 @@ module medidor_vel #(
     input  logic        rst,
     input  logic        step_en,
     input  logic [7:0]  ppr,
-    output logic [31:0] vel_out
+    output logic [19:0] vel_out
 );
 
-    logic [31:0] cnt_tiempo;
-    logic [31:0] pulsos_ventana;
-    logic [31:0] flancos_por_vuelta;
+    logic [23:0] cnt_tiempo;
+    logic [23:0] pulsos_ventana;
 
-    assign flancos_por_vuelta = 32'd4 * {24'd0, ppr};
+    // Divisor secuencial de 28 bits: (pulsos * 15) / ppr  [equivale a (pulsos * 60) / (4 * ppr)]
+    logic        div_busy;
+    logic [4:0]  div_bit;
+    logic [27:0] div_rem;
+    logic [27:0] div_quo;
+    logic [7:0]  div_den;
+
+    wire  [27:0] rem_next = {div_rem[26:0], div_quo[27]};
 
     always_ff @(posedge clk) begin
         if (rst) begin
-            cnt_tiempo     <= 32'd0;
-            pulsos_ventana <= 32'd0;
-            vel_out        <= 32'd0;
-        end else if (cnt_tiempo == CICLOS_VENTANA - 32'd1) begin
-            cnt_tiempo <= 32'd0;
-            if (ppr == 8'd0)
-                vel_out <= 32'd0;
-            else
-                vel_out <= (pulsos_ventana * 32'd60) / flancos_por_vuelta;
-
-            pulsos_ventana <= step_en ? 32'd1 : 32'd0;
+            cnt_tiempo     <= 24'd0;
+            pulsos_ventana <= 24'd0;
+            vel_out        <= 20'd0;
+            div_busy       <= 1'b0;
+            div_bit        <= 5'd0;
+            div_rem        <= 28'd0;
+            div_quo        <= 28'd0;
+            div_den        <= 8'd0;
         end else begin
-            cnt_tiempo <= cnt_tiempo + 32'd1;
-            if (step_en)
-                pulsos_ventana <= pulsos_ventana + 32'd1;
+            // Temporizador de ventana de medición
+            if (cnt_tiempo == CICLOS_VENTANA[23:0] - 24'd1) begin
+                cnt_tiempo     <= 24'd0;
+                pulsos_ventana <= step_en ? 24'd1 : 24'd0;
+
+                if (ppr == 8'd0) begin
+                    vel_out  <= 20'd0;
+                    div_busy <= 1'b0;
+                end else begin
+                    // Inicia división secuencial: pulsos * 15 = (pulsos << 4) - pulsos
+                    div_quo  <= ({4'd0, pulsos_ventana} << 4) - {4'd0, pulsos_ventana};
+                    div_rem  <= 28'd0;
+                    div_den  <= ppr;
+                    div_bit  <= 5'd27;
+                    div_busy <= 1'b1;
+                end
+            end else begin
+                cnt_tiempo <= cnt_tiempo + 24'd1;
+                if (step_en)
+                    pulsos_ventana <= pulsos_ventana + 24'd1;
+            end
+
+            // Ejecución del divisor secuencial (1 bit por ciclo de reloj)
+            if (div_busy) begin
+                if (rem_next >= {20'd0, div_den}) begin
+                    div_rem <= rem_next - {20'd0, div_den};
+                    div_quo <= {div_quo[26:0], 1'b1};
+                end else begin
+                    div_rem <= rem_next;
+                    div_quo <= {div_quo[26:0], 1'b0};
+                end
+
+                if (div_bit == 5'd0) begin
+                    div_busy <= 1'b0;
+                    vel_out  <= (div_quo[26:0] > 27'd99999) ? 20'd99999 :
+                                (rem_next >= {20'd0, div_den}) ? {div_quo[18:0], 1'b1} : {div_quo[18:0], 1'b0};
+                end else begin
+                    div_bit <= div_bit - 5'd1;
+                end
+            end
         end
     end
 
@@ -253,52 +295,127 @@ endmodule
 
 
 // ============================================================================
-// 5. MEDIDOR DE POSICIÓN ANGULAR EN GRADOS (PPR DE 8 BITS)
+// 5. MEDIDOR DE POSICIÓN ANGULAR EN GRADOS (DIVISIÓN SECUENCIAL LIGERA)
 // ============================================================================
 module medidor_dist (
+    input  logic               clk,
+    input  logic               rst,
     input  logic signed [31:0] count,
     input  logic        [7:0]  ppr,
-    output logic        [31:0] dist_mag,
+    output logic        [8:0]  dist_mag,
     output logic               dist_neg
 );
 
     logic        es_negativo;
     logic [31:0] abs_count;
-    logic [31:0] grados;
+    logic [11:0] flancos_vuelta;
+    logic [11:0] flancos_mod;
 
-    assign es_negativo = (count < 32'sd0);
+    // Reduce abs_count módulo (4 * ppr) restando o aprovechando el divisor secuencial
+    // Como (abs_count * 90) / ppr mod 360 == ((abs_count mod (4*ppr)) * 90) / ppr:
+    logic [1:0]  st;
+    logic [5:0]  bit_idx;
+    logic [31:0] rem32;
+    logic [31:0] quo32;
+    logic [18:0] prod_num;
+    logic        sign_lat;
 
-    always_comb begin
-        abs_count = es_negativo ? -count : count;
+    wire [31:0] rem_shift = {rem32[30:0], quo32[31]};
 
-        if (ppr == 8'd0)
-            grados = 32'd0;
-        else
-            grados = ((abs_count * 32'd90) / {24'd0, ppr}) % 360;
+    assign es_negativo    = count[31];
+    assign abs_count      = es_negativo ? (~count + 32'd1) : count;
+    assign flancos_vuelta = {2'd0, ppr, 2'd0}; // 4 * ppr (máximo 1020)
 
-        dist_mag = grados;
-        dist_neg = es_negativo && (dist_mag != 32'd0);
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            st       <= 2'd0;
+            bit_idx  <= 6'd0;
+            rem32    <= 32'd0;
+            quo32    <= 32'd0;
+            prod_num <= 19'd0;
+            sign_lat <= 1'b0;
+            dist_mag <= 9'd0;
+            dist_neg <= 1'b0;
+        end else begin
+            case (st)
+                // Fase 0: Carga abs_count para calcular abs_count % (4 * ppr)
+                2'd0: begin
+                    if (ppr == 8'd0) begin
+                        dist_mag <= 9'd0;
+                        dist_neg <= 1'b0;
+                    end else begin
+                        quo32    <= abs_count;
+                        rem32    <= 32'd0;
+                        sign_lat <= es_negativo;
+                        bit_idx  <= 6'd31;
+                        st       <= 2'd1;
+                    end
+                end
+
+                // Fase 1: 32 ciclos -> obtiene residuo flancos_mod (< 1020)
+                2'd1: begin
+                    if (rem_shift >= {20'd0, flancos_vuelta}) begin
+                        rem32 <= rem_shift - {20'd0, flancos_vuelta};
+                        quo32 <= {quo32[30:0], 1'b1};
+                    end else begin
+                        rem32 <= rem_shift;
+                        quo32 <= {quo32[30:0], 1'b0};
+                    end
+
+                    if (bit_idx == 6'd0) begin
+                        flancos_mod = (rem_shift >= {20'd0, flancos_vuelta}) ?
+                                      (rem_shift[11:0] - flancos_vuelta) : rem_shift[11:0];
+                        // Multiplica flancos_mod * 90 = (flancos_mod * 64) + (flancos_mod * 16) + (flancos_mod * 8) + (flancos_mod * 2)
+                        quo32   <= {13'd0, ({7'd0, flancos_mod} << 6) + ({7'd0, flancos_mod} << 4) +
+                                           ({7'd0, flancos_mod} << 3) + ({7'd0, flancos_mod} << 1)};
+                        rem32   <= 32'd0;
+                        bit_idx <= 6'd18;
+                        st      <= 2'd2;
+                    end else begin
+                        bit_idx <= bit_idx - 6'd1;
+                    end
+                end
+
+                // Fase 2: 19 ciclos -> divide (flancos_mod * 90) / ppr -> grados [0..359]
+                2'd2: begin
+                    if (rem_shift >= {24'd0, ppr}) begin
+                        rem32 <= rem_shift - {24'd0, ppr};
+                        quo32 <= {quo32[30:0], 1'b1};
+                    end else begin
+                        rem32 <= rem_shift;
+                        quo32 <= {quo32[30:0], 1'b0};
+                    end
+
+                    if (bit_idx == 6'd0) begin
+                        dist_mag <= (rem_shift >= {24'd0, ppr}) ? {quo32[7:0], 1'b1} : {quo32[7:0], 1'b0};
+                        dist_neg <= sign_lat && (((rem_shift >= {24'd0, ppr}) ? {quo32[7:0], 1'b1} : {quo32[7:0], 1'b0}) != 9'd0);
+                        st       <= 2'd0;
+                    end else begin
+                        bit_idx <= bit_idx - 6'd1;
+                    end
+                end
+
+                default: st <= 2'd0;
+            endcase
+        end
     end
+
+    wire _unused_dist = &{prod_num, 1'b0};
 
 endmodule
 
 
 // ============================================================================
-// 6. CONVERTIDOR BINARIO A BCD SECUENCIAL (DOUBLE DABBLE 32 BITS)
+// 6. CONVERTIDOR BINARIO A BCD DE 5 DÍGITOS (DOUBLE DABBLE 20 BITS)
 // ============================================================================
-module bin_bcd_32 (
-    input  logic               clk,
-    input  logic               rst,
-    input  logic signed [31:0] num_in,
-    output logic        [39:0] num_out,
-    output logic               signo_out
+module bin_bcd_20 (
+    input  logic        clk,
+    input  logic        rst,
+    input  logic [19:0] mag_in,
+    input  logic        sign_in,
+    output logic [19:0] num_out,
+    output logic        signo_out
 );
-
-    logic        signo_num;
-    logic [31:0] magnitud;
-
-    assign signo_num = num_in[31];
-    assign magnitud  = signo_num ? (~num_in + 32'd1) : num_in;
 
     typedef enum logic [1:0] {
         IDLE  = 2'b00,
@@ -308,14 +425,14 @@ module bin_bcd_32 (
     } state_t;
 
     state_t      state;
-    logic [5:0]  indice;
-    logic [31:0] binario;
-    logic [39:0] decimal;
-    logic [39:0] decimal_mod;
+    logic [4:0]  indice;
+    logic [19:0] binario;
+    logic [19:0] decimal;
+    logic [19:0] decimal_mod;
     logic        signo;
 
     always_comb begin
-        for (int i = 0; i < 10; i++) begin
+        for (int i = 0; i < 5; i++) begin
             if (decimal[i*4 +: 4] >= 4'd5)
                 decimal_mod[i*4 +: 4] = decimal[i*4 +: 4] + 4'd3;
             else
@@ -326,19 +443,19 @@ module bin_bcd_32 (
     always_ff @(posedge clk) begin
         if (rst) begin
             state     <= IDLE;
-            indice    <= 6'd0;
-            binario   <= 32'd0;
-            decimal   <= 40'd0;
+            indice    <= 5'd0;
+            binario   <= 20'd0;
+            decimal   <= 20'd0;
             signo     <= 1'b0;
-            num_out   <= 40'd0;
+            num_out   <= 20'd0;
             signo_out <= 1'b0;
         end else begin
             case (state)
                 IDLE: begin
-                    binario <= magnitud;
-                    signo   <= signo_num;
-                    decimal <= 40'd0;
-                    indice  <= 6'd0;
+                    binario <= mag_in;
+                    signo   <= sign_in;
+                    decimal <= 20'd0;
+                    indice  <= 5'd0;
                     state   <= ADD_3;
                 end
                 ADD_3: begin
@@ -347,10 +464,10 @@ module bin_bcd_32 (
                 end
                 SHIFT: begin
                     {decimal, binario} <= {decimal, binario} << 1;
-                    if (indice == 6'd31)
+                    if (indice == 5'd19)
                         state <= DONE;
                     else begin
-                        indice <= indice + 6'd1;
+                        indice <= indice + 5'd1;
                         state  <= ADD_3;
                     end
                 end
@@ -374,25 +491,25 @@ module display_7seg #(
 )(
     input  logic        clk,
     input  logic        rst,
-    input  logic [39:0] bcd_in,
+    input  logic [19:0] bcd_in,
     input  logic        sign_in,
     output logic [6:0]  seg,
     output logic [5:0]  an
 );
 
-    logic [31:0] cnt_tiempo;
-    logic [3:0]  digit_sel;
+    logic [15:0] cnt_tiempo;
+    logic [2:0]  digit_sel;
     logic [3:0]  current_bcd;
 
     always_ff @(posedge clk) begin
         if (rst) begin
-            cnt_tiempo <= 32'd0;
-            digit_sel  <= 4'd0;
-        end else if (cnt_tiempo == CICLOS_DIGITO - 32'd1) begin
-            cnt_tiempo <= 32'd0;
-            digit_sel  <= (digit_sel == 4'd5) ? 4'd0 : (digit_sel + 4'd1);
+            cnt_tiempo <= 16'd0;
+            digit_sel  <= 3'd0;
+        end else if (cnt_tiempo == CICLOS_DIGITO[15:0] - 16'd1) begin
+            cnt_tiempo <= 16'd0;
+            digit_sel  <= (digit_sel == 3'd5) ? 3'd0 : (digit_sel + 3'd1);
         end else begin
-            cnt_tiempo <= cnt_tiempo + 32'd1;
+            cnt_tiempo <= cnt_tiempo + 16'd1;
         end
     end
 
@@ -400,7 +517,7 @@ module display_7seg #(
         an          = 6'b11_1111;
         current_bcd = 4'hF;
 
-        if (digit_sel < 4'd5) begin
+        if (digit_sel < 3'd5) begin
             an[digit_sel] = 1'b0;
             current_bcd   = bcd_in[digit_sel*4 +: 4];
         end else begin
