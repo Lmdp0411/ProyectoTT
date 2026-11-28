@@ -39,6 +39,7 @@ async def aplicar_reset(dut, estado):
     await ClockCycles(dut.clk, 5)
     await Timer(1, units="ns")
     dut.rst_n.value = 1
+    await ClockCycles(dut.clk, 2)
 
 
 async def mover_encoder(dut, estado, flancos, dir_adelante, ciclos_por_flanco):
@@ -58,7 +59,8 @@ async def mover_encoder(dut, estado, flancos, dir_adelante, ciclos_por_flanco):
 async def verificar_pantalla(dut, etiqueta, esperado, ciclos_digito):
     """Reconstruye los 6 ánodos (uo_out[7] + uio_out[7:3]) y lee los 7 segmentos (uo_out[6:0])."""
     pantalla = ["?"] * 6
-    await ClockCycles(dut.clk, 140)
+    # Espera suficiente para que el divisor compartido (22 ciclos) + BCD (17 ciclos) actualicen
+    await ClockCycles(dut.clk, 120)
 
     for _ in range(6):
         await Timer(1, units="ns")
@@ -85,13 +87,20 @@ async def test_project(dut):
     """Suite de 15 pruebas integrales para el controlador de motor en Tiny Tapeout."""
     cocotb.start_soon(Clock(dut.clk, 100, units="ns").start())
 
-    # En simulación se usan parámetros acelerados (o lee los compilados en u_motor_top)
+    # En simulación RTL y Gate-Level se compila con CICLOS_VENTANA=4000 y CICLOS_DIGITO=4
+    ventana = 4000
+    digito = 4
     try:
-        ventana = int(dut.user_project.u_motor_top.CICLOS_VENTANA.value)
-        digito = int(dut.user_project.u_motor_top.CICLOS_DIGITO.value)
+        v_read = int(dut.user_project.u_motor_top.CICLOS_VENTANA.value)
+        d_read = int(dut.user_project.u_motor_top.CICLOS_DIGITO.value)
+        if 0 < v_read <= 100000:
+            ventana = v_read
+        if 0 < d_read <= 1000:
+            digito = d_read
     except Exception:
-        ventana = 4000
-        digito = 4
+        pass
+
+    dut._log.info(f"Parámetros de simulación: CICLOS_VENTANA={ventana}, CICLOS_DIGITO={digito}")
 
     estado = {"idx": 0, "enc_a": 0, "enc_b": 0, "modo": 1}
     dut.ui_in.value = 100  # PPR = 100 (400 flancos/vuelta)
@@ -125,15 +134,15 @@ async def test_project(dut):
     estado["modo"] = 0
     await aplicar_reset(dut, estado)
     await mover_encoder(dut, estado, 400, True, 4)
-    await ClockCycles(dut.clk, max(20, ventana - 1605 + 20))
+    await ClockCycles(dut.clk, max(60, ventana - 1605 + 60))
     await verificar_pantalla(dut, "07. Velocidad baja (400 flancos = 60 RPM)", " 00060", digito)
 
     await aplicar_reset(dut, estado)
     await mover_encoder(dut, estado, 1600, True, 2)
-    await ClockCycles(dut.clk, max(20, ventana - 3205 + 20))
+    await ClockCycles(dut.clk, max(60, ventana - 3205 + 60))
     await verificar_pantalla(dut, "08. Velocidad alta (1600 flanc = 240 RPM)", " 00240", digito)
 
-    await ClockCycles(dut.clk, ventana + 20)
+    await ClockCycles(dut.clk, ventana + 60)
     await verificar_pantalla(dut, "09. Motor detenido tras frenado (0 RPM)  ", " 00000", digito)
 
     # --- BLOQUE 4: ÁNGULOS NEGATIVOS Y FILTRO ANTI '-0' ---
