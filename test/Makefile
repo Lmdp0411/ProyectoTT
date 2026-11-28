@@ -33,6 +33,7 @@ endif
 
 # Allow sharing configuration between design and testbench via `include`:
 COMPILE_ARGS 		+= -I$(SRC_DIR)
+COMPILE_ARGS 		+= -Ptb.user_project.u_motor_top.CICLOS_VENTANA=4000 -Ptb.user_project.u_motor_top.CICLOS_DIGITO=4
 
 # Include the testbench sources:
 VERILOG_SOURCES += $(PWD)/tb.v
