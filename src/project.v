@@ -366,4 +366,149 @@ module medidor_dist (
                     end
                 end
 
-                // Fase 2:
+                // Fase 2: 17 ciclos -> (flancos_mod * 90) / ppr -> grados [0..359]
+                2'd2: begin
+                    if (rem_next >= {3'd0, ppr}) begin
+                        rem       <= rem_next[9:0] - {2'd0, ppr};
+                        shift_reg <= {shift_reg[15:0], 1'b1};
+                    end else begin
+                        rem       <= rem_next[9:0];
+                        shift_reg <= {shift_reg[15:0], 1'b0};
+                    end
+
+                    if (bit_idx == 5'd0) begin
+                        dist_mag <= (rem_next >= {3'd0, ppr}) ? {shift_reg[7:0], 1'b1} : {shift_reg[7:0], 1'b0};
+                        dist_neg <= sign_lat && (((rem_next >= {3'd0, ppr}) ? {shift_reg[7:0], 1'b1} : {shift_reg[7:0], 1'b0}) != 9'd0);
+                        st       <= 2'd0;
+                    end else begin
+                        bit_idx <= bit_idx - 5'd1;
+                    end
+                end
+
+                default: st <= 2'd0;
+            endcase
+        end
+    end
+
+endmodule
+
+
+// ============================================================================
+// 6. CONVERTIDOR BINARIO A BCD DE 5 DÍGITOS (DOUBLE DABBLE 17 BITS COMPACTO)
+// ============================================================================
+module bin_bcd_17 (
+    input  logic        clk,
+    input  logic        rst,
+    input  logic [16:0] mag_in,
+    input  logic        sign_in,
+    output logic [19:0] num_out,
+    output logic        signo_out
+);
+
+    logic        busy;
+    logic [4:0]  indice;
+    logic [16:0] binario;
+    logic [19:0] decimal;
+    logic [19:0] decimal_adj;
+    logic        signo;
+
+    always_comb begin
+        for (int i = 0; i < 5; i++) begin
+            if (decimal[i*4 +: 4] >= 4'd5)
+                decimal_adj[i*4 +: 4] = decimal[i*4 +: 4] + 4'd3;
+            else
+                decimal_adj[i*4 +: 4] = decimal[i*4 +: 4];
+        end
+    end
+
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            busy      <= 1'b0;
+            indice    <= 5'd0;
+            binario   <= 17'd0;
+            decimal   <= 20'd0;
+            signo     <= 1'b0;
+            num_out   <= 20'd0;
+            signo_out <= 1'b0;
+        end else if (!busy) begin
+            binario <= mag_in;
+            signo   <= sign_in;
+            decimal <= 20'd0;
+            indice  <= 5'd16;
+            busy    <= 1'b1;
+        end else begin
+            {decimal, binario} <= {decimal_adj, binario} << 1;
+            if (indice == 5'd0) begin
+                num_out   <= {decimal_adj[18:0], binario[16]};
+                signo_out <= signo;
+                busy      <= 1'b0;
+            end else begin
+                indice <= indice - 5'd1;
+            end
+        end
+    end
+
+endmodule
+
+
+// ============================================================================
+// 7. CONTROLADOR MULTIPLEXADO DE 6 DISPLAYS (5 DÍGITOS + 1 SIGNO)
+// ============================================================================
+module display_7seg #(
+    parameter logic [31:0] CICLOS_DIGITO = 32'd9_000
+)(
+    input  logic        clk,
+    input  logic        rst,
+    input  logic [19:0] bcd_in,
+    input  logic        sign_in,
+    output logic [6:0]  seg,
+    output logic [5:0]  an
+);
+
+    logic [15:0] cnt_tiempo;
+    logic [2:0]  digit_sel;
+    logic [3:0]  current_bcd;
+
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            cnt_tiempo <= 16'd0;
+            digit_sel  <= 3'd0;
+        end else if (cnt_tiempo == CICLOS_DIGITO[15:0] - 16'd1) begin
+            cnt_tiempo <= 16'd0;
+            digit_sel  <= (digit_sel == 3'd5) ? 3'd0 : (digit_sel + 3'd1);
+        end else begin
+            cnt_tiempo <= cnt_tiempo + 16'd1;
+        end
+    end
+
+    always_comb begin
+        an          = 6'b11_1111;
+        current_bcd = 4'hF;
+
+        if (digit_sel < 3'd5) begin
+            an[digit_sel] = 1'b0;
+            current_bcd   = bcd_in[digit_sel*4 +: 4];
+        end else begin
+            an[5]       = 1'b0;
+            current_bcd = sign_in ? 4'hE : 4'hF;
+        end
+    end
+
+    always_comb begin
+        case (current_bcd)
+            4'd0:    seg = 7'b0000001;
+            4'd1:    seg = 7'b1001111;
+            4'd2:    seg = 7'b0010010;
+            4'd3:    seg = 7'b0000110;
+            4'd4:    seg = 7'b1001100;
+            4'd5:    seg = 7'b0100100;
+            4'd6:    seg = 7'b0100000;
+            4'd7:    seg = 7'b0001111;
+            4'd8:    seg = 7'b0000000;
+            4'd9:    seg = 7'b0000100;
+            4'hE:    seg = 7'b1111110;
+            default: seg = 7'b1111111;
+        endcase
+    end
+
+endmodule
