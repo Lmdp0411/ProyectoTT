@@ -219,98 +219,89 @@ module calculador_vel_dist #(
 );
 
     logic [23:0] cnt_tiempo;
-    logic [16:0] pulsos_ventana;
-    logic [16:0] vel_lat;
+    logic [13:0] pulsos_ventana;
+    logic        modo_prev;
 
     logic        div_busy;
     logic        div_is_vel;
     logic [4:0]  div_bit;
     logic [7:0]  div_rem;
-    logic [20:0] div_quo;
-    logic [7:0]  div_den;
-    logic        div_sign_lat;
+    logic [17:0] div_quo;
 
-    wire  [8:0]  rem_next = {div_rem, div_quo[20]};
-    wire  [20:0] prod_15  = ({4'd0, pulsos_ventana} << 4) - {4'd0, pulsos_ventana};
+    wire  [8:0]  rem_next = {div_rem, div_quo[17]};
+    wire  [17:0] prod_15  = ({4'd0, pulsos_ventana} << 4) - {4'd0, pulsos_ventana};
     wire  [16:0] prod_90  = ({7'd0, flancos_mod} << 6) + ({7'd0, flancos_mod} << 4) +
                             ({7'd0, flancos_mod} << 3) + ({7'd0, flancos_mod} << 1);
+    wire  [16:0] quo_next = (rem_next >= {1'b0, ppr}) ? {div_quo[15:0], 1'b1} : {div_quo[15:0], 1'b0};
 
     always_ff @(posedge clk) begin
         if (rst) begin
             cnt_tiempo     <= 24'd0;
-            pulsos_ventana <= 17'd0;
-            vel_lat        <= 17'd0;
+            pulsos_ventana <= 14'd0;
+            modo_prev      <= 1'b0;
             div_busy       <= 1'b0;
             div_is_vel     <= 1'b0;
             div_bit        <= 5'd0;
             div_rem        <= 8'd0;
-            div_quo        <= 21'd0;
-            div_den        <= 8'd0;
-            div_sign_lat   <= 1'b0;
+            div_quo        <= 18'd0;
             mag_out        <= 17'd0;
             sign_out       <= 1'b0;
         end else begin
+            modo_prev <= modo;
+
+            if (modo != modo_prev) begin
+                mag_out  <= 17'd0;
+                sign_out <= 1'b0;
+            end
+
             if (cnt_tiempo == CICLOS_VENTANA[23:0] - 24'd1) begin
                 cnt_tiempo     <= 24'd0;
-                pulsos_ventana <= step_en ? 17'd1 : 17'd0;
+                pulsos_ventana <= step_en ? 14'd1 : 14'd0;
 
                 if (ppr == 8'd0) begin
-                    vel_lat <= 17'd0;
-                end else begin
-                    div_quo      <= prod_15;
-                    div_rem      <= 8'd0;
-                    div_den      <= ppr;
-                    div_bit      <= 5'd20;
-                    div_is_vel   <= 1'b1;
-                    div_sign_lat <= 1'b0;
-                    div_busy     <= 1'b1;
+                    mag_out  <= 17'd0;
+                    sign_out <= 1'b0;
+                end else if (modo == 1'b0) begin
+                    div_quo    <= prod_15;
+                    div_rem    <= 8'd0;
+                    div_bit    <= 5'd17;
+                    div_is_vel <= 1'b1;
+                    div_busy   <= 1'b1;
                 end
             end else begin
                 cnt_tiempo <= cnt_tiempo + 24'd1;
-                if (step_en)
-                    pulsos_ventana <= pulsos_ventana + 17'd1;
+                if (step_en && (pulsos_ventana != 14'h3FFF))
+                    pulsos_ventana <= pulsos_ventana + 14'd1;
 
-                if (!div_busy) begin
+                if (!div_busy && (modo == 1'b1)) begin
                     if (ppr == 8'd0) begin
                         mag_out  <= 17'd0;
                         sign_out <= 1'b0;
-                    end else if (modo == 1'b0) begin
-                        mag_out  <= vel_lat;
-                        sign_out <= 1'b0;
                     end else begin
-                        div_quo      <= {4'd0, prod_90};
-                        div_rem      <= 8'd0;
-                        div_den      <= ppr;
-                        div_bit      <= 5'd20;
-                        div_is_vel   <= 1'b0;
-                        div_sign_lat <= dist_neg;
-                        div_busy     <= 1'b1;
+                        div_quo    <= {1'b0, prod_90};
+                        div_rem    <= 8'd0;
+                        div_bit    <= 5'd17;
+                        div_is_vel <= 1'b0;
+                        div_busy   <= 1'b1;
                     end
                 end
             end
 
             if (div_busy) begin
-                if (rem_next >= {1'b0, div_den}) begin
-                    div_rem <= rem_next[7:0] - div_den;
-                    div_quo <= {div_quo[19:0], 1'b1};
-                end else begin
+                if (rem_next >= {1'b0, ppr})
+                    div_rem <= rem_next[7:0] - ppr;
+                else
                     div_rem <= rem_next[7:0];
-                    div_quo <= {div_quo[19:0], 1'b0};
-                end
+                div_quo <= {div_quo[16:0], (rem_next >= {1'b0, ppr})};
 
                 if (div_bit == 5'd0) begin
                     div_busy <= 1'b0;
-                    if (div_is_vel) begin
-                        vel_lat <= (div_quo[19:0] > 20'd99999) ? 17'd99999 :
-                                   (rem_next >= {1'b0, div_den}) ? {div_quo[15:0], 1'b1} : {div_quo[15:0], 1'b0};
-                        if (modo == 1'b0) begin
-                            mag_out  <= (div_quo[19:0] > 20'd99999) ? 17'd99999 :
-                                        (rem_next >= {1'b0, div_den}) ? {div_quo[15:0], 1'b1} : {div_quo[15:0], 1'b0};
-                            sign_out <= 1'b0;
-                        end
-                    end else if (modo == 1'b1) begin
-                        mag_out  <= (rem_next >= {1'b0, div_den}) ? {8'd0, div_quo[7:0], 1'b1} : {8'd0, div_quo[7:0], 1'b0};
-                        sign_out <= div_sign_lat && (((rem_next >= {1'b0, div_den}) ? {div_quo[7:0], 1'b1} : {div_quo[7:0], 1'b0}) != 9'd0);
+                    if (div_is_vel && (modo == 1'b0)) begin
+                        mag_out  <= quo_next;
+                        sign_out <= 1'b0;
+                    end else if (!div_is_vel && (modo == 1'b1)) begin
+                        mag_out  <= {8'd0, quo_next[8:0]};
+                        sign_out <= dist_neg && (quo_next[8:0] != 9'd0);
                     end
                 end else begin
                     div_bit <= div_bit - 5'd1;
@@ -336,7 +327,6 @@ module bin_bcd_17 (
     logic [16:0] binario;
     logic [19:0] decimal;
     logic [19:0] decimal_adj;
-    logic        signo;
 
     always_comb begin
         decimal_adj[3:0]   = (decimal[3:0]   >= 4'd5) ? (decimal[3:0]   + 4'd3) : decimal[3:0];
@@ -352,12 +342,10 @@ module bin_bcd_17 (
             indice    <= 5'd0;
             binario   <= 17'd0;
             decimal   <= 20'd0;
-            signo     <= 1'b0;
             num_out   <= 20'd0;
             signo_out <= 1'b0;
         end else if (!busy) begin
             binario <= mag_in;
-            signo   <= sign_in;
             decimal <= 20'd0;
             indice  <= 5'd16;
             busy    <= 1'b1;
@@ -365,7 +353,7 @@ module bin_bcd_17 (
             {decimal, binario} <= {decimal_adj, binario} << 1;
             if (indice == 5'd0) begin
                 num_out   <= {decimal_adj[18:0], binario[16]};
-                signo_out <= signo;
+                signo_out <= sign_in;
                 busy      <= 1'b0;
             end else begin
                 indice <= indice - 5'd1;
