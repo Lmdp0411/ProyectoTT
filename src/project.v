@@ -209,6 +209,7 @@ module calculador_vel_bcd #(
     logic [23:0] cnt_tiempo;
     logic [12:0] pulsos_ventana;
     logic        modo_prev;
+    logic        step_d;
 
     logic [2:0]  fase;        // 0: inactivo, 1: div PPR, 2..6: div 10 (dígitos 0..4)
     logic        div_is_vel;
@@ -233,6 +234,7 @@ module calculador_vel_bcd #(
             cnt_tiempo     <= 24'd0;
             pulsos_ventana <= 13'd0;
             modo_prev      <= 1'b0;
+            step_d         <= 1'b0;
             fase           <= 3'd0;
             div_is_vel     <= 1'b0;
             div_bit        <= 5'd0;
@@ -244,6 +246,7 @@ module calculador_vel_bcd #(
             signo_out      <= 1'b0;
         end else begin
             modo_prev <= modo;
+            step_d    <= step_en;
 
             if (modo != modo_prev) begin
                 bcd_out   <= 20'd0;
@@ -269,11 +272,12 @@ module calculador_vel_bcd #(
                 if (step_en && (pulsos_ventana != 13'h1FFF))
                     pulsos_ventana <= pulsos_ventana + 13'd1;
 
-                if ((fase == 3'd0) && (modo == 1'b1)) begin
+                if (modo == 1'b1) begin
                     if (ppr == 8'd0) begin
                         bcd_out   <= 20'd0;
                         signo_out <= 1'b0;
-                    end else begin
+                        fase      <= 3'd0;
+                    end else if ((fase == 3'd0) || (step_d && !div_is_vel)) begin
                         fase       <= 3'd1;
                         div_is_vel <= 1'b0;
                         div_quo    <= prod_90;
@@ -283,18 +287,16 @@ module calculador_vel_bcd #(
                 end
             end
 
-            if (fase != 3'd0) begin
+            if ((fase != 3'd0) && !(step_d && (modo == 1'b1) && !div_is_vel)) begin
                 if (div_bit != 5'd0) begin
                     div_rem <= rem_step;
                     div_quo <= quo_step;
                     div_bit <= div_bit - 5'd1;
                 end else begin
-                    // Fin de los 17 bits de la fase actual
                     div_rem <= 8'd0;
                     div_bit <= 5'd16;
 
                     if (fase == 3'd1) begin
-                        // Terminó división entre PPR; preparar extracción de 5 dígitos BCD
                         if (div_is_vel) begin
                             div_quo   <= quo_step;
                             sign_work <= 1'b0;
@@ -304,7 +306,6 @@ module calculador_vel_bcd #(
                         end
                         fase <= 3'd2;
                     end else begin
-                        // Guardar dígito BCD (rem_step[3:0]) desplazando hacia la derecha
                         div_quo <= quo_step;
                         if (fase == 3'd6) begin
                             fase <= 3'd0;
