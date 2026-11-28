@@ -55,9 +55,6 @@ module top #(
     logic        dir;
     logic [9:0]  flancos_mod;
     logic        dist_neg;
-
-    logic [15:0] mag_bcd_in;
-    logic        sign_bcd_in;
     logic [19:0] bcd_out;
     logic        signo_out;
 
@@ -80,7 +77,7 @@ module top #(
         .dist_neg    (dist_neg)
     );
 
-    calculador_vel_dist #(
+    calculador_vel_bcd #(
         .CICLOS_VENTANA (CICLOS_VENTANA)
     ) u_calc (
         .clk         (clk),
@@ -90,17 +87,8 @@ module top #(
         .ppr         (ppr),
         .flancos_mod (flancos_mod),
         .dist_neg    (dist_neg),
-        .mag_out     (mag_bcd_in),
-        .sign_out    (sign_bcd_in)
-    );
-
-    bin_bcd_16 u_bcd (
-        .clk       (clk),
-        .rst       (rst),
-        .mag_in    (mag_bcd_in),
-        .sign_in   (sign_bcd_in),
-        .num_out   (bcd_out),
-        .signo_out (signo_out)
+        .bcd_out     (bcd_out),
+        .signo_out   (signo_out)
     );
 
     display_7seg #(
@@ -204,7 +192,7 @@ module contador_mod_4ppr (
 endmodule
 
 
-module calculador_vel_dist #(
+module calculador_vel_bcd #(
     parameter logic [31:0] CICLOS_VENTANA = 32'd10_000_000
 )(
     input  logic        clk,
@@ -214,44 +202,52 @@ module calculador_vel_dist #(
     input  logic [7:0]  ppr,
     input  logic [9:0]  flancos_mod,
     input  logic        dist_neg,
-    output logic [15:0] mag_out,
-    output logic        sign_out
+    output logic [19:0] bcd_out,
+    output logic        signo_out
 );
 
     logic [23:0] cnt_tiempo;
     logic [12:0] pulsos_ventana;
     logic        modo_prev;
 
-    logic        div_busy;
+    logic [2:0]  fase;        // 0: inactivo, 1: div PPR, 2..6: div 10 (dígitos 0..4)
     logic        div_is_vel;
     logic [4:0]  div_bit;
     logic [7:0]  div_rem;
     logic [16:0] div_quo;
+    logic [19:0] bcd_work;
+    logic        sign_work;
 
+    wire  [7:0]  divisor  = (fase == 3'd1) ? ppr : 8'd10;
     wire  [8:0]  rem_next = {div_rem, div_quo[16]};
+    wire         ge_div   = (rem_next >= {1'b0, divisor});
+    wire  [7:0]  rem_step = ge_div ? (rem_next[7:0] - divisor) : rem_next[7:0];
+    wire  [16:0] quo_step = {div_quo[15:0], ge_div};
+
     wire  [16:0] prod_15  = ({4'd0, pulsos_ventana} << 4) - {4'd0, pulsos_ventana};
     wire  [16:0] prod_90  = ({7'd0, flancos_mod} << 6) + ({7'd0, flancos_mod} << 4) +
                             ({7'd0, flancos_mod} << 3) + ({7'd0, flancos_mod} << 1);
-    wire  [15:0] quo_next = (rem_next >= {1'b0, ppr}) ? {div_quo[14:0], 1'b1} : {div_quo[14:0], 1'b0};
 
     always_ff @(posedge clk) begin
         if (rst) begin
             cnt_tiempo     <= 24'd0;
             pulsos_ventana <= 13'd0;
             modo_prev      <= 1'b0;
-            div_busy       <= 1'b0;
+            fase           <= 3'd0;
             div_is_vel     <= 1'b0;
             div_bit        <= 5'd0;
             div_rem        <= 8'd0;
             div_quo        <= 17'd0;
-            mag_out        <= 16'd0;
-            sign_out       <= 1'b0;
+            bcd_work       <= 20'd0;
+            sign_work      <= 1'b0;
+            bcd_out        <= 20'd0;
+            signo_out      <= 1'b0;
         end else begin
             modo_prev <= modo;
 
             if (modo != modo_prev) begin
-                mag_out  <= 16'd0;
-                sign_out <= 1'b0;
+                bcd_out   <= 20'd0;
+                signo_out <= 1'b0;
             end
 
             if (cnt_tiempo == CICLOS_VENTANA[23:0] - 24'd1) begin
@@ -259,104 +255,69 @@ module calculador_vel_dist #(
                 pulsos_ventana <= step_en ? 13'd1 : 13'd0;
 
                 if (ppr == 8'd0) begin
-                    mag_out  <= 16'd0;
-                    sign_out <= 1'b0;
+                    bcd_out   <= 20'd0;
+                    signo_out <= 1'b0;
                 end else if (modo == 1'b0) begin
+                    fase       <= 3'd1;
+                    div_is_vel <= 1'b1;
                     div_quo    <= prod_15;
                     div_rem    <= 8'd0;
                     div_bit    <= 5'd16;
-                    div_is_vel <= 1'b1;
-                    div_busy   <= 1'b1;
                 end
             end else begin
                 cnt_tiempo <= cnt_tiempo + 24'd1;
                 if (step_en && (pulsos_ventana != 13'h1FFF))
                     pulsos_ventana <= pulsos_ventana + 13'd1;
 
-                if (!div_busy && (modo == 1'b1)) begin
+                if ((fase == 3'd0) && (modo == 1'b1)) begin
                     if (ppr == 8'd0) begin
-                        mag_out  <= 16'd0;
-                        sign_out <= 1'b0;
+                        bcd_out   <= 20'd0;
+                        signo_out <= 1'b0;
                     end else begin
+                        fase       <= 3'd1;
+                        div_is_vel <= 1'b0;
                         div_quo    <= prod_90;
                         div_rem    <= 8'd0;
                         div_bit    <= 5'd16;
-                        div_is_vel <= 1'b0;
-                        div_busy   <= 1'b1;
                     end
                 end
             end
 
-            if (div_busy) begin
-                if (rem_next >= {1'b0, ppr})
-                    div_rem <= rem_next[7:0] - ppr;
-                else
-                    div_rem <= rem_next[7:0];
-                div_quo <= {div_quo[15:0], (rem_next >= {1'b0, ppr})};
-
-                if (div_bit == 5'd0) begin
-                    div_busy <= 1'b0;
-                    if (div_is_vel && (modo == 1'b0)) begin
-                        mag_out  <= quo_next;
-                        sign_out <= 1'b0;
-                    end else if (!div_is_vel && (modo == 1'b1)) begin
-                        mag_out  <= {7'd0, quo_next[8:0]};
-                        sign_out <= dist_neg && (quo_next[8:0] != 9'd0);
-                    end
-                end else begin
+            if (fase != 3'd0) begin
+                if (div_bit != 5'd0) begin
+                    div_rem <= rem_step;
+                    div_quo <= quo_step;
                     div_bit <= div_bit - 5'd1;
+                end else begin
+                    // Fin de los 17 bits de la fase actual
+                    div_rem <= 8'd0;
+                    div_bit <= 5'd16;
+
+                    if (fase == 3'd1) begin
+                        // Terminó división entre PPR; preparar extracción de 5 dígitos BCD
+                        if (div_is_vel) begin
+                            div_quo   <= quo_step;
+                            sign_work <= 1'b0;
+                        end else begin
+                            div_quo   <= {8'd0, quo_step[8:0]};
+                            sign_work <= dist_neg && (quo_step[8:0] != 9'd0);
+                        end
+                        fase <= 3'd2;
+                    end else begin
+                        // Guardar dígito BCD (rem_step[3:0]) desplazando hacia la derecha
+                        div_quo <= quo_step;
+                        if (fase == 3'd6) begin
+                            fase <= 3'd0;
+                            if (div_is_vel == (modo == 1'b0)) begin
+                                bcd_out   <= {rem_step[3:0], bcd_work[19:4]};
+                                signo_out <= sign_work;
+                            end
+                        end else begin
+                            bcd_work <= {rem_step[3:0], bcd_work[19:4]};
+                            fase     <= fase + 3'd1;
+                        end
+                    end
                 end
-            end
-        end
-    end
-
-endmodule
-
-
-module bin_bcd_16 (
-    input  logic        clk,
-    input  logic        rst,
-    input  logic [15:0] mag_in,
-    input  logic        sign_in,
-    output logic [19:0] num_out,
-    output logic        signo_out
-);
-
-    logic        busy;
-    logic [3:0]  indice;
-    logic [15:0] binario;
-    logic [19:0] decimal;
-    logic [19:0] decimal_adj;
-
-    always_comb begin
-        decimal_adj[3:0]   = (decimal[3:0]   >= 4'd5) ? (decimal[3:0]   + 4'd3) : decimal[3:0];
-        decimal_adj[7:4]   = (decimal[7:4]   >= 4'd5) ? (decimal[7:4]   + 4'd3) : decimal[7:4];
-        decimal_adj[11:8]  = (decimal[11:8]  >= 4'd5) ? (decimal[11:8]  + 4'd3) : decimal[11:8];
-        decimal_adj[15:12] = (decimal[15:12] >= 4'd5) ? (decimal[15:12] + 4'd3) : decimal[15:12];
-        decimal_adj[19:16] = (decimal[19:16] >= 4'd5) ? (decimal[19:16] + 4'd3) : decimal[19:16];
-    end
-
-    always_ff @(posedge clk) begin
-        if (rst) begin
-            busy      <= 1'b0;
-            indice    <= 4'd0;
-            binario   <= 16'd0;
-            decimal   <= 20'd0;
-            num_out   <= 20'd0;
-            signo_out <= 1'b0;
-        end else if (!busy) begin
-            binario <= mag_in;
-            decimal <= 20'd0;
-            indice  <= 4'd15;
-            busy    <= 1'b1;
-        end else begin
-            {decimal, binario} <= {decimal_adj, binario} << 1;
-            if (indice == 4'd0) begin
-                num_out   <= {decimal_adj[18:0], binario[15]};
-                signo_out <= sign_in;
-                busy      <= 1'b0;
-            end else begin
-                indice <= indice - 4'd1;
             end
         end
     end
